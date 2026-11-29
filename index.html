@@ -681,6 +681,7 @@ html[data-theme="dark"] .stale{background:rgba(10,132,255,.16)}
   .tab-fab:hover{transform:none}
 }
 .p-logo .i{width:40px;height:40px;stroke-width:1.4}
+.positions{padding:0 16px 16px}.position{margin-top:12px;padding:12px;border:1px solid var(--separator,rgba(128,128,128,.2));border-radius:20px;background:rgba(128,128,128,.04)}.position-head,.position-fields{display:flex;align-items:center;justify-content:space-between;gap:12px}.position-fields{margin:8px 0 16px}.position-fields>.inp{min-width:0;flex:1}.position-fields .money-field{width:116px;flex-shrink:0}.position-fields .num{width:85px}.position .member-grid{margin-top:8px}.position .member-toggle{min-height:44px}.add-position{min-height:44px;margin-top:8px}.position-head .btn-link{min-height:32px}
 </style>
 </head>
 <body>
@@ -919,6 +920,17 @@ function blankEvening() {
   return { id: uid(), createdAt: Date.now(), title: "", note: "", people: [blankPerson(), blankPerson()], result: null };
 }
 /* Приведение данных из localStorage к актуальной схеме */
+// null = все (включая будущих участников); [] = никто, расчёт запрещён.
+function positions(p) {
+  if (!Array.isArray(p.items)) p.items = [{id:uid(), title:p.note || "", amount:p.amount || "", members:Array.isArray(p.scope) && p.scope.length ? [...new Set(p.scope.concat(p.id))] : null}];
+  return p.items;
+}
+function personTotal(p, rounding) {
+  return positions(p).reduce((n, x) => n + Math.round(money(x.amount, rounding) * 100), 0) / 100;
+}
+function positionMembers(x, people) {
+  return people.map(p => p.id).filter(id => x.members === null || x.members.includes(id));
+}
 function normalizeEvening(raw) {
   if (!raw || typeof raw !== "object") return blankEvening();
   const ev = {
@@ -934,6 +946,7 @@ function normalizeEvening(raw) {
     id: p && p.id ? p.id : uid(),
     name: p && typeof p.name === "string" ? p.name : "",
     amount: p && p.amount != null ? String(p.amount) : "",
+    items: p && Array.isArray(p.items) ? p.items.filter(x => x && typeof x === "object").map(x => ({id:uid(), title:typeof x.title === "string" ? x.title : "", amount:String(x.amount || ""), members:Array.isArray(x.members) ? [...new Set(x.members)] : null})) : undefined,
     scope: p && Array.isArray(p.scope) && p.scope.length ? p.scope.slice() : null,
     note: p && typeof p.note === "string" ? p.note : ""
   }));
@@ -942,6 +955,7 @@ function normalizeEvening(raw) {
   ev.people.forEach((p) => {
     if (p.scope) { p.scope = p.scope.filter((id) => ids[id] && id !== p.id); if (!p.scope.length) p.scope = null; }
   });
+  ev.people.forEach(p => positions(p).forEach(x => { if (x.members !== null) x.members = x.members.filter(id => ids[id]); }));
   return ev;
 }
 function normalizeGroups(raw) {
@@ -966,6 +980,8 @@ function normalizeHistory(raw) {
     declared: r.declared == null ? null : Number(r.declared),
     participantCount: Number(r.participantCount) || (Array.isArray(r.people) ? r.people.length : 0),
     count: Array.isArray(r.transfers) ? r.transfers.length : 0,
+    snapshot: r.snapshot ? normalizeEvening(r.snapshot) : null,
+    filter: r.filter || "all",
     signature: typeof r.signature === "string" ? r.signature : "",
     people: Array.isArray(r.people) ? r.people.map((p) => ({
       name: String(p.name || "Без имени"),
@@ -1120,8 +1136,7 @@ function confirmSheet(opts) {
       поэтому сумма балансов ровно 0 и копейки никуда не теряются.
    3. Жадная минимизация: максимальный должник → максимальный кредитор.
       Каждый перевод гасит одного из двух участников, значит переводов
-      никогда не больше (должников + кредиторов − 1) — это и есть минимум
-      для жадного алгоритма.
+      не больше (должников + кредиторов − 1). Глобальный минимум не гарантируется.
    ========================================================================== */
 function computeSplit(evening, settings) {
   const st = settings || state.settings;
@@ -1133,11 +1148,12 @@ function computeSplit(evening, settings) {
     id: p.id,
     name: (p.name || "").trim() || "Участник " + (i + 1),
     raw: 0,
+    items: positions(p),
     amountStr: p.amount,
     scope: p.scope,
     note: p.note
   }));
-  people.forEach((p) => { p.raw = money(p.amountStr, st.rounding); });
+  people.forEach((p) => { p.raw = personTotal(p, st.rounding); });
 
   const byId = {};
   people.forEach((p) => { byId[p.id] = p; });
@@ -1156,18 +1172,19 @@ function computeSplit(evening, settings) {
   people.forEach((p) => {
     if (p.raw <= 0) return;
     if (!payerSet[p.id]) { excluded.push(p.name); excludedSpend += p.raw; return; }
-    /* scope хранит «остальных» участников траты (как их выбирает интерфейс),
-       а сам плательщик входит в свой круг всегда. Пустой список = все участники. */
-    let scope = Array.isArray(p.scope) && p.scope.length ? p.scope.filter((id) => memberSet[id]) : [];
-    if (!scope.length) scope = memberIds.slice();
-    else if (scope.indexOf(p.id) === -1) scope = scope.concat([p.id]);
-    expenses.push({ payer: p.id, amount: p.raw, scope: scope, note: p.note || "" });
+    p.items.forEach(x => {
+      const amount = money(x.amount, st.rounding);
+      if (amount <= 0) return;
+      const scope = positionMembers(x, people);
+      if (!scope.length) throw new Error("Выберите, кто скидывается на позицию");
+      expenses.push({payer:p.id, amount, scope, note:x.title || ""});
+    });
   });
 
   const inPlay = {};
-  expenses.forEach((e) => e.scope.forEach((id) => { inPlay[id] = true; }));
+  expenses.forEach((e) => { inPlay[e.payer] = true; e.scope.forEach((id) => { inPlay[id] = true; }); });
   const players = people.filter((p) => inPlay[p.id]);
-  const totalUnit = expenses.reduce((a, e) => a + e.amount, 0);
+  const totalUnit = expenses.reduce((a, e) => a + Math.round(e.amount * 100), 0) / 100;
 
   /* ---- разбиение каждой траты между её кругом ---- */
   const paidSteps = {}, shareSteps = {};
@@ -1223,7 +1240,7 @@ function computeSplit(evening, settings) {
   const sig = JSON.stringify({
     f: activeAll ? "all" : state.filter,
     p: players.map((p) => [p.name, paidSteps[p.id], shareSteps[p.id], p.raw, (p.scope || []).join(",")]),
-    t: totalUnit, d: declared, c: st.currency, r: st.rounding
+    items: expenses, t: totalUnit, d: declared, c: st.currency, r: st.rounding
   });
 
   return {
@@ -1259,10 +1276,11 @@ function validateEvening(evening) {
     seen[key] = true;
   });
   const emptyNames = names.some((n) => !n);
-  const spenders = ev.people.filter((p) => money(p.amount) > 0);
-  const rounds = ev.people.filter((p) => p.scope && p.scope.length).length;
+  const spenders = ev.people.filter((p) => personTotal(p) > 0);
+  const rounds = ev.people.filter(p => positions(p).some(x => x.members !== null)).length;
+  const invalidItems = ev.people.some(p => positions(p).some(x => money(x.amount) > 0 && !positionMembers(x, ev.people).length));
   const focused = state.filter !== "all" ? ev.people.find((p) => p.id === state.filter) : null;
-  const focusEmpty = !!(focused && money(focused.amount) <= 0);
+  const focusEmpty = !!(focused && personTotal(focused) <= 0);
   const effective = focused ? (focusEmpty ? 0 : 1) : spenders.length;
   return {
     dupes: dupes,
@@ -1270,8 +1288,8 @@ function validateEvening(evening) {
     spenders: spenders.length,
     rounds: rounds,
     focusEmpty: focusEmpty,
-    canCalc: ev.people.length >= 2 && effective >= 1 && !emptyNames && dupes.length === 0,
-    reason: ev.people.length < 2 ? "Добавьте хотя бы двух участников"
+    canCalc: !invalidItems && ev.people.length >= 2 && effective >= 1 && !emptyNames && dupes.length === 0,
+    reason: invalidItems ? "В каждой оплаченной позиции выберите хотя бы одного участника" : ev.people.length < 2 ? "Добавьте хотя бы двух участников"
       : effective < 1 ? (focusEmpty ? "У выбранного участника нет трат — впишите сумму или вернитесь к «всем»" : "Укажите, кто и сколько потратил")
       : emptyNames ? "Заполните имена всех участников"
       : dupes.length ? "Имена не должны повторяться"
@@ -1283,57 +1301,35 @@ function validateEvening(evening) {
    ЭКРАН «РАСЧЁТ»
    ========================================================================== */
 function personItemHTML(p, idx) {
-  const name = (p.name || "").trim();
-  const open = !!state.expanded[p.id];
-  const scope = Array.isArray(p.scope) ? p.scope.filter((id) => id !== p.id) : null;
-  const others = state.evening.people.filter((q) => q.id !== p.id);
-  const scopeLabel = !scope ? "Кто участвовал" : "Круг: " + (scope.length + 1) + " " + pluralPeople(scope.length + 1);
-  const scopeNames = !scope ? "" : scope.map((id) => {
-    const q = state.evening.people.find((x) => x.id === id);
-    return q ? (q.name.trim() || "—") : "";
-  }).filter(Boolean).join(", ");
-  return '' +
-  '<div class="p-item" data-item="' + p.id + '">' +
-    '<div class="row">' +
-      avatarHTML(name, idx) +
-      '<div class="row-main">' +
-        '<input class="inp inp-name" type="text" data-name="' + p.id + '" value="' + esc(p.name) + '" placeholder="Имя участника" ' +
-          'autocomplete="off" autocapitalize="words" spellcheck="false" enterkeyhint="next" aria-label="Имя участника ' + (idx + 1) + '">' +
-        '<div class="row-rest">' +
-          '<button class="btn-link' + (scope ? "" : " muted") + '" data-scope="' + p.id + '" aria-expanded="' + open + '" aria-controls="meta-' + p.id + '">' +
-            esc(scopeLabel) +
-          '</button>' +
-          (scopeNames ? '<span class="row-note" title="' + esc(scopeNames) + '">' + esc(scopeNames) + '</span>' : '') +
-        '</div>' +
-      '</div>' +
-      '<div class="money-field">' +
-        '<input class="inp num" type="text" inputmode="decimal" data-amount="' + p.id + '" value="' + esc(p.amount) + '" placeholder="0" ' +
-          'aria-label="Сколько потратил ' + esc(name || "участник " + (idx + 1)) + '" enterkeyhint="done">' +
-        '<span class="money-cur">' + symbolNow() + '</span>' +
-      '</div>' +
-      '<button class="icon-btn danger" data-remove="' + p.id + '" aria-label="Удалить ' + esc(name || "участника") + '">' + ico("trash", "i-sm") + '</button>' +
-    '</div>' +
-    '<div class="meta' + (open ? " is-open" : "") + '" id="meta-' + p.id + '">' +
-      '<div class="meta-in">' +
-        '<div class="meta-label">За кого платил ' + esc(name || "участник") + '</div>' +
-        '<div class="member-grid">' +
-          '<button class="member-toggle mt-all' + (scope ? "" : " is-on") + '" data-scope-all="' + p.id + '">Все' + (scope ? "" : " · " + others.length) + '</button>' +
-          others.map((q) => {
-            const on = scope ? scope.indexOf(q.id) > -1 : true;
-            return '<button class="member-toggle' + (on ? " is-on" : "") + '" data-scope-one="' + p.id + '" data-member="' + q.id + '" aria-pressed="' + on + '">' +
-              '<i style="background:' + avatarColor(q.name, 0) + '">' + esc(initials(q.name)) + '</i>' + esc((q.name || "").trim() || "Без имени") +
-            '</button>';
-          }).join("") +
-        '</div>' +
-        '<div class="meta-label">Комментарий к трате</div>' +
-        '<input class="inp inp-note" type="text" data-pnote="' + p.id + '" value="' + esc(p.note) + '" maxlength="90" ' +
-          'placeholder="Например: такси домой" autocomplete="off" enterkeyhint="done" aria-label="Комментарий к трате">' +
-        '<div class="meta-hint">' + (scope
-          ? "Делится между " + (scope.length + 1) + " " + pluralPeople(scope.length + 1) + " — вместе с плательщиком."
-          : "Трата делится поровну на всех участников расчёта.") + '</div>' +
-      '</div>' +
-    '</div>' +
-  '</div>';
+  const items = positions(p);
+  return '<div class="p-item" data-item="'+p.id+'"><div class="row">'+avatarHTML(p.name,idx)+
+    '<div class="row-main"><input class="inp inp-name" data-name="'+p.id+'" value="'+esc(p.name)+'" placeholder="Имя участника" aria-label="Имя участника"></div>'+
+    '<span class="num" data-person-total="'+p.id+'">'+fmtAmount(personTotal(p))+'</span>'+
+    '<button class="icon-btn danger" data-remove="'+p.id+'" aria-label="Удалить участника">'+ico("trash","i-sm")+'</button></div>'+
+    '<div class="positions">'+items.map((x,i) => {
+      const members = positionMembers(x,state.evening.people);
+      return '<section class="position" data-position="'+x.id+'"><div class="position-head"><span class="meta-label">Позиция '+(i+1)+'</span><button class="btn-link" data-item-action="remove" data-owner="'+p.id+'" data-pos="'+x.id+'" aria-label="Удалить позицию '+(i+1)+'">Удалить</button></div>'+
+      '<div class="position-fields"><input class="inp inp-note" data-item-title="'+x.id+'" data-owner="'+p.id+'" value="'+esc(x.title)+'" placeholder="Что купили" aria-label="Название позиции" maxlength="90"><div class="money-field"><input class="inp num" inputmode="decimal" data-item-amount="'+x.id+'" data-owner="'+p.id+'" value="'+esc(x.amount)+'" placeholder="0" aria-label="Сумма позиции"><span class="money-cur">'+symbolNow()+'</span></div></div>'+
+      '<div class="meta-label">Кто скидывается</div><div class="member-grid"><button class="member-toggle'+(x.members === null ? ' is-on':'')+'" data-item-action="all" data-owner="'+p.id+'" data-pos="'+x.id+'" aria-pressed="'+(x.members === null)+'">Все</button>'+
+      state.evening.people.map((q,j) => '<button class="member-toggle'+(members.includes(q.id)?' is-on':'')+'" data-item-action="member" data-owner="'+p.id+'" data-pos="'+x.id+'" data-member="'+q.id+'" aria-pressed="'+members.includes(q.id)+'">'+esc(q.name.trim() || 'Участник '+(j+1))+(q.id===p.id?' · платит':'')+'</button>').join('')+'</div>'+
+      '<div class="meta-hint">'+(!members.length?'Никто не выбран — выберите участников.':members.includes(p.id)?'Плательщик тоже скидывается.':'Плательщик не скидывается — ему вернут всю сумму.')+'</div></section>';
+    }).join('')+'<button class="btn-link add-position" data-item-action="add" data-owner="'+p.id+'">+ Добавить позицию</button></div></div>';
+}
+function positionAction(el) {
+  const p = state.evening.people.find(p => p.id === el.dataset.owner);
+  if (!p) return;
+  const items = positions(p), action = el.dataset.itemAction;
+  const x = items.find(x => x.id === el.dataset.pos);
+  if (action === 'add') items.push({id:uid(),title:'',amount:'',members:null});
+  else if (!x) return;
+  else if (action === 'remove') p.items = items.filter(q => q !== x);
+  else if (action === 'all') x.members = null;
+  else if (action === 'member') {
+    const ids = positionMembers(x,state.evening.people), id = el.dataset.member;
+    x.members = ids.includes(id) ? ids.filter(q => q !== id) : ids.concat(id);
+  }
+  state.evening.result = null; state.savedSig = null;
+  persist('evening'); Calc.render();
 }
 function calcHeaderHTML() {
   const d = new Date(state.evening.createdAt || Date.now());
@@ -1354,12 +1350,12 @@ function peopleHintHTML() {
   if (!state.evening.people.length) return "";
   if (v.dupes.length) return '<div class="hint hint-warn">Имя «' + esc(v.dupes[0]) + '» встречается дважды — имена должны различаться.</div>';
   if (v.emptyNames) return '<div class="hint">Впишите имена — они попадут в результат.</div>';
-  if (v.rounds) return '<div class="hint">У ' + v.rounds + ' ' + plural(v.rounds, "участника", "участников", "участников") + ' настроен свой круг: их траты делятся не на всех.</div>';
+  if (v.rounds) return '<div class="hint">У ' + v.rounds + ' ' + plural(v.rounds, "участника", "участников", "участников") + ' есть позиции со своим списком участников.</div>';
   return "";
 }
 function peopleCardHTML() {
   const people = state.evening.people;
-  const total = people.reduce((a, p) => a + money(p.amount), 0);
+  const total = people.reduce((a, p) => a + personTotal(p), 0);
   return '' +
   '<div class="card">' +
     '<div class="card-head">' +
@@ -1368,7 +1364,7 @@ function peopleCardHTML() {
     '</div>' +
     '<div class="list" id="peopleList">' +
       (people.length ? people.map(personItemHTML).join("") :
-        '<div class="empty"><span class="empty-ic">' + ico("people") + '</span><b>Пока никого</b>Добавьте друзей и укажите, кто сколько потратил — приложение оставит минимум переводов.</div>') +
+        '<div class="empty"><span class="empty-ic">' + ico("people") + '</span><b>Пока никого</b>Добавьте друзей и укажите, кто сколько потратил — приложение сократит число переводов.</div>') +
     '</div>' +
     '<div id="peopleHintWrap">' + peopleHintHTML() + '</div>' +
     '<div class="card-foot">' +
@@ -1377,7 +1373,7 @@ function peopleCardHTML() {
   '</div>';
 }
 function totalHintHTML() {
-  const peopleTotal = state.evening.people.reduce((a, p) => a + money(p.amount), 0);
+  const peopleTotal = state.evening.people.reduce((a, p) => a + personTotal(p), 0);
   const declared = String(state.evening.note || "").trim();
   const declaredVal = declared === "" ? null : money(declared);
   if (declaredVal == null) return '<div class="hint">Знаете чек целиком? Впишите его — покажем расхождение с тем, что указали участники. Это необязательно.</div>';
@@ -1422,7 +1418,7 @@ function roundCardHTML() {
   if (ppl.length < 2) return "";
   const active = state.filter;
   const activeName = active === "all" ? "" : (ppl.find((p) => p.id === active) || {}).name;
-  const spenders = ppl.filter((p) => money(p.amount) > 0).length;
+  const spenders = ppl.filter((p) => personTotal(p) > 0).length;
   const res = state.evening.result;
   const resCount = res && res.transfers ? res.transfers.length : null;
   return '' +
@@ -1431,14 +1427,14 @@ function roundCardHTML() {
     '<div class="chips-scroll">' +
       '<button class="tchip tchip-all' + (active === "all" ? " is-on" : "") + '" data-round="all">всех (' + ppl.length + ')</button>' +
       ppl.map((p) => {
-        const nSpend = money(p.amount);
+        const nSpend = personTotal(p);
         return '<button class="tchip' + (active === p.id ? " is-on" : "") + '" data-round="' + p.id + '">' + esc((p.name || "").trim()) + '</button>';
       }).join("") +
     '</div>' +
     '<div class="round-hint">' +
       (active === "all"
-        ? "Делим поровну между всеми: " + spenders + " " + plural(spenders, "трата", "траты", "трат") + "."
-        : "Считаем только расходы " + esc(activeName) + " и делим их на всех; траты остальных остаются за скобками.") +
+        ? "Каждую позицию делим только между выбранными в ней участниками."
+        : "Считаем только расходы " + esc(activeName) + "; у каждой позиции свой список участников. Траты остальных не учитываются.") +
       (resCount != null ? " Сейчас в результате " + resCount + " " + pluralTransfers(resCount) + "." : "") +
     '</div>' +
   '</div>';
@@ -1516,7 +1512,7 @@ function resultBlockHTML() {
   reconcileHTML(res) +
   '<div class="card">' +
     '<div class="card-head"><span class="card-title">' + res.transfers.length + ' ' + pluralTransfers(res.transfers.length) + '</span>' +
-      '<span class="card-meta">' + (res.savedCount > 0 ? "на " + res.savedCount + " " + plural(res.savedCount, "перевод", "перевода", "переводов") + " меньше" : "минимум") + '</span>' +
+      '<span class="card-meta">' + (res.savedCount > 0 ? "на " + res.savedCount + " " + plural(res.savedCount, "перевод", "перевода", "переводов") + " меньше" : "без лишних переводов") + '</span>' +
     '</div>' +
     transfersHTML(res) +
     (res.excluded.length
@@ -1550,7 +1546,7 @@ const Calc = {
   syncMeta() {
     const meta = $("#peopleMeta");
     if (!meta) return;
-    const total = state.evening.people.reduce((a, p) => a + money(p.amount), 0);
+    const total = state.evening.people.reduce((a, p) => a + personTotal(p), 0);
     meta.textContent = state.evening.people.length + " · " + fmtAmount(total);
   },
   syncAvatar(id) {
@@ -1594,7 +1590,7 @@ const Calc = {
     const anchor = $("#resultAnchor");
     if (anchor && anchor.scrollIntoView) anchor.scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "start" });
     if (res.transfers.length === 0 && res.participantCount >= 2) Toast.show("Переводы не нужны — все в нуле");
-    else Toast.show(res.transfers.length + " " + pluralTransfers(res.transfers.length) + " — это минимум");
+    else Toast.show(res.transfers.length + " " + pluralTransfers(res.transfers.length) + " — долги сведены");
   },
   invalidate() {
     if (!state.evening.result) return;
@@ -1628,7 +1624,7 @@ function shareText(rec) {
     lines.push("Переводы не нужны — все в нуле.");
   }
   lines.push("");
-  lines.push(rec.transfers.length + " " + pluralTransfers(rec.transfers.length) + " — минимум переводов для этого расчёта");
+  lines.push(rec.transfers.length + " " + pluralTransfers(rec.transfers.length) + " — долги сведены");
   lines.push("Посчитано в «Скинемся»");
   return lines.join("\n");
 }
@@ -1655,6 +1651,7 @@ function copyText(text, okMsg) {
 function saveCurrentToHistory() {
   const res = state.evening.result;
   if (!res) return;
+  if (state.dirty) { Toast.show("Сначала пересчитайте изменённые позиции"); return; }
   if (state.savedSig === res.signature) { Toast.show("Этот расчёт уже в истории"); return; }
   const rec = {
     id: uid(), createdAt: Date.now(),
@@ -1663,6 +1660,8 @@ function saveCurrentToHistory() {
     currency: state.settings.currency, rounding: state.settings.rounding,
     total: res.total, declared: res.declared,
     participantCount: res.participantCount, count: res.transfers.length,
+    snapshot: JSON.parse(JSON.stringify({...state.evening, result:null})),
+    filter: state.filter,
     signature: res.signature,
     people: res.people.map((p) => ({ name: p.name, paid: p.paid, owed: p.owed, net: p.net })),
     transfers: res.transfers.map((t) => ({ fromName: t.fromName, toName: t.toName, amount: t.amount }))
@@ -1726,6 +1725,13 @@ function openHistoryDetail(id) {
   });
 }
 function loadRecordIntoCalc(rec) {
+  if (rec.snapshot) {
+    state.evening = normalizeEvening(JSON.parse(JSON.stringify(rec.snapshot)));
+    state.evening.result = null;
+    state.settings.currency = rec.currency; state.settings.rounding = rec.rounding;
+    state.filter = rec.filter || 'all'; state.expanded = {}; state.dirty = true; state.savedSig = null;
+    persist('all'); go('calc'); Toast.show('Позиции и участники восстановлены'); return;
+  }
   const amountOf = (v) => (Math.round(v) === v ? String(Math.round(v)) : String(v).replace(".", ","));
   state.evening = {
     id: uid(), createdAt: Date.now(),
@@ -1883,7 +1889,7 @@ function parseNames(raw) {
 function importGroupIntoCalc(id) {
   const g = state.groups.find((x) => x.id === id);
   if (!g) return;
-  const existing = state.evening.people.filter((p) => (p.name || "").trim() || money(p.amount) > 0);
+  const existing = state.evening.people.filter((p) => (p.name || "").trim() || personTotal(p) > 0);
   const names = g.people.filter((n) => !existing.some((p) => p.name.trim().toLowerCase() === n.toLowerCase()));
   if (!names.length && existing.length) { Toast.show("Все из группы уже в расчёте"); return; }
   state.evening.people = existing.concat(names.map((n) => blankPerson(n)));
@@ -2009,6 +2015,7 @@ function pickRounding() {
     onMount: (body) => {
       $$("[data-pick]", body).forEach((btn) => btn.addEventListener("click", () => {
         state.settings.rounding = btn.getAttribute("data-pick");
+        state.evening.result = null; state.savedSig = null; persist("evening");
         persist("settings");
         Sheet.close();
         renderActive();
@@ -2033,7 +2040,7 @@ const Profile = {
     '<div class="p-hero">' +
       '<div class="p-logo">' + ico("users", "i") + '</div>' +
       '<div class="p-name">Скинемся</div>' +
-      '<div class="p-ver num">версия 1.1 · офлайн</div>' +
+      '<div class="p-ver num">версия 1.2 · позиции и офлайн</div>' +
     '</div>' +
     '<div class="p-stat">' +
       '<div><div class="ps-v num">' + recs + '</div><div class="ps-k">' + pluralRecords(recs) + ' в истории</div></div>' +
@@ -2073,7 +2080,7 @@ const Profile = {
       '<div class="set-title">Что умеет</div>' +
       '<div class="set-body" style="padding-top:0">' +
         '<ul class="p-list">' +
-          '<li><b>Свой круг у траты</b> — такси делится только на тех, кто ехал.</li>' +
+          '<li><b>Несколько позиций у плательщика</b> — отдельная сумма и участники для каждой покупки. Плательщика можно исключить.</li>' +
           '<li><b>Любой участник как центр</b> — режим «только расходы Даши».</li>' +
           '<li><b>Сверка с чеком</b> — общая сумма сверяется с тем, что указали люди.</li>' +
           '<li><b>Группы и история</b> — «Квартира» в один тап, расчёты под рукой.</li>' +
@@ -2097,7 +2104,7 @@ const screens = {
   profile: Profile
 };
 function hasWork() {
-  return !!state.evening.result || state.evening.people.some((p) => (p.name || "").trim() || money(p.amount) > 0);
+  return !!state.evening.result || state.evening.people.some((p) => (p.name || "").trim() || personTotal(p) > 0);
 }
 function buildScreens() {
   const app = $("#app");
@@ -2157,10 +2164,11 @@ function removePerson(id) {
   const p = state.evening.people.find((x) => x.id === id);
   if (!p) return;
   const label = (p.name || "").trim() || "участника";
-  const hasData = (p.name || "").trim() || money(p.amount) > 0;
+  const hasData = (p.name || "").trim() || personTotal(p) > 0;
   const doRemove = () => {
     state.evening.people = state.evening.people.filter((x) => x.id !== id);
     state.evening.people.forEach((x) => {
+      positions(x).forEach(item => { if (item.members !== null) item.members = item.members.filter(member => member !== id); });
       if (x.scope) { x.scope = x.scope.filter((s) => s !== id); if (!x.scope.length) x.scope = null; }
     });
     if (state.filter === id) state.filter = "all";
@@ -2289,7 +2297,7 @@ function doAction(act, el) {
   }
 }
 function resetEvening() {
-  const hasWork = state.evening.people.some((p) => (p.name || "").trim() || money(p.amount) > 0) || !!state.evening.result;
+  const hasWork = state.evening.people.some((p) => (p.name || "").trim() || personTotal(p) > 0) || !!state.evening.result;
   const doReset = () => {
     state.evening = blankEvening();
     state.filter = "all"; state.expanded = {}; state.savedSig = null; state.dirty = false;
@@ -2317,6 +2325,8 @@ function resetEvening() {
    ОБРАБОТЧИКИ
    ========================================================================== */
 function onClickApp(e) {
+  const itemButton = e.target.closest("[data-item-action]");
+  if (itemButton) { positionAction(itemButton); return; }
   const el = e.target.closest("[data-act],[data-nav],[data-round],[data-scope],[data-scope-all],[data-scope-one],[data-remove],[data-import],[data-hist],[data-hset],[data-preset],[data-g-calc],[data-g-edit],[data-g-del],[data-theme-set]");
   if (!el || !$("#app").contains(el)) return;
   const d = el.dataset;
@@ -2334,7 +2344,7 @@ function onClickApp(e) {
   if (d.gCalc) {
     const g = state.groups.find((x) => x.id === d.gCalc);
     if (!g) return;
-    const busy = !!state.evening.result || state.evening.people.some((p) => (p.name || "").trim() || money(p.amount) > 0);
+    const busy = !!state.evening.result || state.evening.people.some((p) => (p.name || "").trim() || personTotal(p) > 0);
     if (!busy) return loadGroupIntoEmptyCalc(d.gCalc);
     return confirmSheet({
       title: "Начать с группы «" + g.name + "»?",
@@ -2367,10 +2377,22 @@ function onClickApp(e) {
 function onInputApp(e) {
   const t = e.target;
   if (!t || !t.matches) return;
+  if (t.matches("[data-item-title],[data-item-amount]")) {
+    const p = state.evening.people.find(p => p.id === t.dataset.owner);
+    const x = p && positions(p).find(x => x.id === (t.dataset.itemTitle || t.dataset.itemAmount));
+    if (!x) return;
+    if (t.hasAttribute('data-item-amount')) { setMoneyInput(t); x.amount = t.value; }
+    else x.title = t.value;
+    const total = document.querySelector('[data-person-total="'+p.id+'"]');
+    if (total) total.textContent = fmtAmount(personTotal(p));
+    Calc.syncMeta(); Calc.syncTotalHint(); Calc.syncPeopleHint(); Calc.syncCTA();
+    Calc.invalidate(); persist('evening'); return;
+  }
   if (t.matches("[data-name]")) {
     const p = state.evening.people.find((x) => x.id === t.getAttribute("data-name"));
     if (!p) return;
     p.name = t.value;
+    document.querySelectorAll('[data-item-action="member"][data-member="'+p.id+'"]').forEach(b => { b.textContent = (p.name.trim() || 'Без имени') + (b.dataset.owner === p.id ? ' · платит' : ''); });
     Calc.syncAvatar(p.id);
     Calc.syncPeopleHint();
     Calc.syncCTA();
@@ -2615,6 +2637,5 @@ document.addEventListener("click", (e) => {
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
 else init();
 </script>
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v4bc70e2c01a94c73b74392e4234840661791215815920" integrity="sha512-L0ha0OXavK/8okipN9F8BtP84dg9DUhPERbBXzwI6dgTA55d2+yweo3pn5CSFYs45/r8md2+xvUPtTdvTNRfjA==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
